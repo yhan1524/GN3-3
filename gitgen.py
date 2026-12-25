@@ -54,6 +54,8 @@ MASK_PATTERNS = {
     "API_KEY": r"(sk-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|AIza[0-9A-Za-z_\-]{35})",
     "SECRET": r"(?i)((?:password|secret|token|api_key)\s*[:=]\s*)['\"]?[^\s'\"]+['\"]?",
     "EMAIL": r"[\w.+-]+@[\w-]+\.[\w.]+",
+    "RRN": r"\b\d{6}-[1-4]\d{6}\b",                  # 주민등록번호
+    "PHONE": r"\b01[016789]-?\d{3,4}-?\d{4}\b",      # 휴대전화 번호
 }
 
 
