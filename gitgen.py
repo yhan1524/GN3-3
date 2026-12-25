@@ -3,6 +3,13 @@
 사용법:
     python gitgen.py commit
     python gitgen.py pr --temperature 0.5
+
+구조: 한 파일 안에서 역할별로 함수를 나눴다.
+    Git 수집 → 안전 모드 → 프롬프트 → AI 호출 → 검증/후처리 → 출력
+각 단계는 앞 단계의 결과(문자열/딕셔너리)만 받으므로, 한 단계를 바꿔도
+다른 단계는 고칠 필요가 없다. (예: AI 회사를 바꿔도 call_ai만 수정)
+
+종료 코드: 0 = 정상 또는 변경 사항 없음, 1 = 오류(Git/API/응답 해석)
 """
 import argparse
 import json
@@ -18,6 +25,9 @@ LINE = "=" * 60
 
 
 # ---------------------------------------------------------------- Git
+# Git 수집은 AI 호출과 분리한다.
+# - API Key 없이도 이 부분만 따로 실행/테스트할 수 있다.
+# - 변경이 없으면 API를 부르기 전에 끝나서 비용이 들지 않는다.
 def git(*args):
     """git 명령을 실행하고 출력을 문자열로 돌려준다."""
     result = subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8")
@@ -64,6 +74,11 @@ def safe_filter(diff, max_files=10, max_lines=200):
 
 
 # ---------------------------------------------------------------- 프롬프트
+# 프롬프트는 세 부분으로 나눈다.
+# - SYSTEM : 역할과 규칙. commit/pr 공통이라 한 곳에만 둔다.
+# - FORMATS: 명령별 출력 양식(JSON). 양식만 바꾸고 싶을 때 여기만 고치면 된다.
+# - build_prompt: 매번 바뀌는 입력(status, diff, context)을 끼워 넣는다.
+# JSON으로 받는 이유: 제목/본문/섹션을 코드가 정확히 꺼내서 검증할 수 있다.
 SYSTEM = """너는 git diff를 읽고 커밋 메시지와 PR 설명을 쓰는 시니어 개발자다.
 - diff에 있는 내용만 근거로 쓴다. 없는 변경이나 테스트 결과를 지어내지 않는다.
 - [MASKED...] 표시는 가려진 민감정보이니 추측하지 않는다.
@@ -97,7 +112,9 @@ def build_prompt(kind, status, diff, context):
 def call_ai(prompt, model, temperature, max_tokens):
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
-        sys.exit("[오류] 환경변수 OPENAI_API_KEY 가 설정되지 않았습니다.")
+        sys.exit("[오류] 환경변수 OPENAI_API_KEY 가 설정되지 않았습니다.\n"
+                 "  조치: export OPENAI_API_KEY=\"sk-...\"  (Windows: $env:OPENAI_API_KEY=\"sk-...\")\n"
+                 "  키 발급: https://platform.openai.com/api-keys")
 
     body = {
         "model": model,
@@ -115,12 +132,13 @@ def call_ai(prompt, model, temperature, max_tokens):
         with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.load(resp)
     except urllib.error.HTTPError as e:
-        reasons = {401: "인증 실패 (API Key 확인)", 404: "모델 이름 또는 URL 오류",
-                   429: "요청 한도 초과 또는 잔액 부족"}
-        reason = reasons.get(e.code, "서버 오류" if e.code >= 500 else "잘못된 요청")
+        reasons = {401: "인증 실패 → API Key가 맞는지 확인하세요",
+                   404: "모델 이름 또는 URL 오류 → --model 값을 확인하세요",
+                   429: "요청 한도 초과 또는 잔액 부족 → 잠시 후 다시 시도하거나 결제 상태를 확인하세요"}
+        reason = reasons.get(e.code, "서버 오류 → 잠시 후 다시 시도하세요" if e.code >= 500 else "잘못된 요청")
         sys.exit(f"[API 오류] HTTP {e.code} - {reason}\n{e.read().decode(errors='replace')[:300]}")
     except urllib.error.URLError as e:
-        sys.exit(f"[네트워크 오류] {e.reason}")
+        sys.exit(f"[네트워크 오류] {e.reason} → 인터넷 연결을 확인하세요")
     except TimeoutError:
         sys.exit("[네트워크 오류] 응답 시간 초과")
 
@@ -132,6 +150,10 @@ def call_ai(prompt, model, temperature, max_tokens):
 
 
 # ---------------------------------------------------------------- 검증/후처리
+# 규칙을 어기면 "다시 생성" 대신 "코드로 고치기(후처리)"를 택했다.
+# - 재생성은 API를 한 번 더 불러 비용이 두 배가 되고, 다시 어길 수도 있다.
+# - 제목 길이·마침표·빈 섹션 같은 형식 오류는 코드로 확실하게 고칠 수 있다.
+# - 내용이 틀린 경우는 후처리로 못 고치므로 사람이 검토한다.
 def as_list(value):
     items = value if isinstance(value, list) else [value] if value else []
     return [str(x).lstrip("-*• ").strip() for x in items if str(x).strip()]
@@ -144,6 +166,13 @@ def fix_title(title, limit):
         print(f"[검증] 제목이 {len(title)}자라 {limit}자로 잘랐습니다.")
         title = title[:limit].rstrip()
     return title
+
+
+def limit_bullets(items, name, max_count):
+    """불릿 개수 검증: 너무 많으면 앞에서부터 max_count개만 남긴다."""
+    if len(items) > max_count:
+        print(f"[검증] {name} 불릿 {len(items)}개 → {max_count}개로 줄였습니다.")
+    return items[:max_count]
 
 
 def bullets(items):
@@ -169,7 +198,7 @@ def main():
     status, diff = collect_changes()
     if not status.strip():
         print("변경 사항이 없습니다.")
-        return
+        sys.exit(0)
 
     if args.safe_mode:
         diff = safe_filter(diff)
@@ -177,19 +206,22 @@ def main():
     result = call_ai(build_prompt(args.command, status, diff, args.context),
                      args.model, args.temperature, args.max_tokens)
 
-    section("변경 요약", status.rstrip() + "\n\n" + bullets(as_list(result.get("summary"))))
+    section("변경 요약", status.rstrip() + "\n\n" + bullets(limit_bullets(as_list(result.get("summary")), "변경 요약", 3)))
 
     if args.command == "commit":
         title = fix_title(result.get("title", ""), 72)
         if len(title) > 50:
             print(f"[검증] 커밋 제목 {len(title)}자 (50자 이내 권장)")
-        body = as_list(result.get("body"))
+        body = limit_bullets(as_list(result.get("body")), "커밋 본문", 3)
         section("커밋 메시지", title + ("\n\n" + bullets(body) if body else ""))
     else:
         title = fix_title(result.get("title", ""), 80)
         parts = []
         for header, key in [("Why", "why"), ("What", "what"), ("How to Test", "how_to_test")]:
-            items = as_list(result.get(key)) or ["(직접 작성 필요)"]
+            items = limit_bullets(as_list(result.get(key)), header, 5)
+            if not items:  # 섹션마다 불릿 최소 1개
+                print(f"[검증] {header} 섹션이 비어 있어 안내 문구를 넣었습니다.")
+                items = ["(직접 작성 필요)"]
             parts.append(f"## {header}\n{bullets(items)}")
         section("PR 제목", title)
         section("PR 본문", "\n\n".join(parts))
